@@ -1315,7 +1315,7 @@ const ChatPage = ({ lang, user }) => {
       });
 
       const data = await response.json();
-      const reply = data?.content?.[0]?.text || (lang === "es"
+      const reply = data?.text || (lang === "es"
         ? "Disculpa, tuve un problema técnico. ¿Puedes repetir tu pregunta?"
         : "Sorry, I had a technical issue. Can you repeat your question?");
 
