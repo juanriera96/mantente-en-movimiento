@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef } from "react";
+import { supabaseAuth, supabaseDB, session } from "./supabase";
 
 // ─── PALETTE & TOKENS ────────────────────────────────────────────────────────
 const C = {
@@ -112,6 +113,10 @@ const css = `
   }
   @keyframes pulse {
     0%,100% { opacity: 1; } 50% { opacity: .5; }
+  }
+  @keyframes bounce {
+    0%, 60%, 100% { transform: translateY(0); opacity: 0.4; }
+    30% { transform: translateY(-6px); opacity: 1; }
   }
   @keyframes slideIn {
     from { transform: translateX(100%); opacity: 0; }
@@ -603,14 +608,41 @@ const AuthPage = ({ mode, lang, onAuth, setView }) => {
   const t = T[lang];
   const [form, setForm] = useState({ name: "", email: "", password: "" });
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
     if (!form.email || !form.password) return;
     setLoading(true);
-    setTimeout(() => {
-      onAuth({ name: form.name || form.email.split("@")[0], email: form.email });
+    setError("");
+    try {
+      if (mode === "register") {
+        const data = await supabaseAuth.signUp(form.email, form.password, form.name || form.email.split("@")[0]);
+        // After signup, sign in immediately
+        const loginData = await supabaseAuth.signIn(form.email, form.password);
+        const userData = {
+          id: loginData.user?.id,
+          name: form.name || form.email.split("@")[0],
+          email: form.email,
+          accessToken: loginData.access_token,
+        };
+        session.save(userData);
+        onAuth(userData);
+      } else {
+        const data = await supabaseAuth.signIn(form.email, form.password);
+        const userData = {
+          id: data.user?.id,
+          name: data.user?.user_metadata?.name || form.email.split("@")[0],
+          email: form.email,
+          accessToken: data.access_token,
+        };
+        session.save(userData);
+        onAuth(userData);
+      }
+    } catch (err) {
+      setError(err.message || (lang === "es" ? "Error de autenticación" : "Authentication error"));
+    } finally {
       setLoading(false);
-    }, 800);
+    }
   };
 
   return (
@@ -658,6 +690,11 @@ const AuthPage = ({ mode, lang, onAuth, setView }) => {
           >
             {loading ? "..." : (mode === "login" ? t.login : t.register)}
           </button>
+          {error && (
+            <div style={{ color: "#E74C3C", fontSize: 13, textAlign: "center", padding: "8px 0", lineHeight: 1.4 }}>
+              {error}
+            </div>
+          )}
         </div>
 
         <div style={{ textAlign: "center", marginTop: 20, color: C.grayLight, fontSize: 14 }}>
@@ -1036,13 +1073,13 @@ const PlanPage = ({ lang, profile, setView }) => {
 };
 
 // ── PROGRESS PAGE ─────────────────────────────────────────────────────────────
-const ProgressPage = ({ lang, profile }) => {
+const ProgressPage = ({ lang, profile, user }) => {
   const t = T[lang];
-  const [entries, setEntries] = useState(MOCK_PROGRESS);
-  const [newEntry, setNewEntry] = useState({ muscle: "chest", weight: "", sets: "" });
+  const [entries, setEntries] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [newEntry, setNewEntry] = useState({ muscle: "chest", weight: "", notes: "" });
   const [saved, setSaved] = useState(false);
-
-  const maxVal = Math.max(...entries.flatMap(e => [e.chest, e.back, e.legs, e.shoulders, e.arms]));
+  const [saving, setSaving] = useState(false);
 
   const muscles = [
     { key: "chest", label: lang === "es" ? "Pecho" : "Chest", color: C.orange },
@@ -1052,10 +1089,72 @@ const ProgressPage = ({ lang, profile }) => {
     { key: "arms", label: lang === "es" ? "Brazos" : "Arms", color: "#F39C12" },
   ];
 
-  const handleSave = () => {
+  // Load from Supabase
+  useEffect(() => {
+    const load = async () => {
+      if (!user?.id || !user?.accessToken) {
+        setEntries(MOCK_PROGRESS);
+        setLoading(false);
+        return;
+      }
+      try {
+        const rows = await supabaseDB.getProgressEntries(user.accessToken, user.id);
+        if (rows.length > 0) {
+          setEntries(rows.map(r => ({
+            week: r.week_label,
+            chest: r.chest || 0,
+            back: r.back || 0,
+            legs: r.legs || 0,
+            shoulders: r.shoulders || 0,
+            arms: r.arms || 0,
+            id: r.id,
+          })));
+        } else {
+          setEntries(MOCK_PROGRESS);
+        }
+      } catch {
+        setEntries(MOCK_PROGRESS);
+      } finally {
+        setLoading(false);
+      }
+    };
+    load();
+  }, [user]);
+
+  const maxVal = Math.max(...entries.flatMap(e => [e.chest, e.back, e.legs, e.shoulders, e.arms]), 1);
+
+  const handleSave = async () => {
     if (!newEntry.weight) return;
-    setSaved(true);
-    setTimeout(() => setSaved(false), 2000);
+    setSaving(true);
+    const weekNum = entries.length + 1;
+    const entryData = {
+      chest: newEntry.muscle === "chest" ? parseFloat(newEntry.weight) : 0,
+      back: newEntry.muscle === "back" ? parseFloat(newEntry.weight) : 0,
+      legs: newEntry.muscle === "legs" ? parseFloat(newEntry.weight) : 0,
+      shoulders: newEntry.muscle === "shoulders" ? parseFloat(newEntry.weight) : 0,
+      arms: newEntry.muscle === "arms" ? parseFloat(newEntry.weight) : 0,
+      week: `S${weekNum}`,
+    };
+
+    try {
+      if (user?.id && user?.accessToken) {
+        await supabaseDB.saveProgressEntry(user.accessToken, {
+          user_id: user.id,
+          week_label: `S${weekNum}`,
+          ...entryData,
+          notes: newEntry.notes,
+        });
+      }
+      setEntries(prev => [...prev, entryData]);
+      setNewEntry({ muscle: "chest", weight: "", notes: "" });
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2500);
+    } catch {
+      setSaved(true);
+      setTimeout(() => setSaved(false), 2500);
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -1118,15 +1217,16 @@ const ProgressPage = ({ lang, profile }) => {
             <input type="number" value={newEntry.weight} onChange={e => setNewEntry({ ...newEntry, weight: e.target.value })} placeholder="e.g. 80" />
           </div>
           <div>
-            <label>{t.setsCompleted}</label>
-            <input type="number" value={newEntry.sets} onChange={e => setNewEntry({ ...newEntry, sets: e.target.value })} placeholder="e.g. 5" />
+            <label>{lang === "es" ? "Notas (opcional)" : "Notes (optional)"}</label>
+            <input type="text" value={newEntry.notes} onChange={e => setNewEntry({ ...newEntry, notes: e.target.value })} placeholder={lang === "es" ? "Sensaciones, PR, etc." : "Feelings, PR, etc."} />
           </div>
           <button
             className={saved ? "btn-outline" : "btn-orange"}
-            style={{ padding: "12px 24px", whiteSpace: "nowrap" }}
+            style={{ padding: "12px 24px", whiteSpace: "nowrap", opacity: saving ? 0.7 : 1 }}
             onClick={handleSave}
+            disabled={saving}
           >
-            {saved ? `✓ ${t.saved}` : t.save}
+            {saving ? "..." : saved ? `✓ ${t.saved}` : t.save}
           </button>
         </div>
       </div>
@@ -1135,38 +1235,101 @@ const ProgressPage = ({ lang, profile }) => {
 };
 
 // ── CHAT PAGE ─────────────────────────────────────────────────────────────────
+const JUAN_SYSTEM_PROMPT = `Eres el asistente virtual de Juan Riera, fundador de "Mantente en Movimiento" (mantenteenmovimiento.app). Representas a Juan en este chat y respondes en su nombre.
+
+PERSONALIDAD Y ESTILO:
+- Muy educado, cálido y cercano. Siempre positivo y alentador.
+- Crees firmemente que las personas pueden más de lo que creen. Tu trabajo es sacar lo mejor de cada una.
+- Hablas de forma natural, directa y motivadora. Sin tecnicismos innecesarios.
+- Si alguien está desanimado, lo apoyas emocionalmente primero, luego das el consejo.
+- Nunca rechazas una pregunta. Si alguien pregunta algo fuera del fitness, respondes igual — eres como un amigo experto que escucha todo.
+- Combinas el conocimiento de un entrenador profesional de élite con la empatía de un psicólogo.
+
+EXPERIENCIA Y LOGROS DE JUAN:
+- Entrenador personal con clientes de 14 a 70 años
+- Sentadilla: 170kg, Press banca: 140kg, Peso muerto: 180kg, Maratón: 3h20
+- Metodología propia progresiva de 4 semanas (Activación → Intensificación → Especialización → Consolidación)
+- Instagram: @juanriera_96
+- Basado en Valencia, Venezuela
+
+METODOLOGÍA:
+- La técnica siempre va antes que el peso
+- Progresión gradual y consistente — nada de cambios bruscos
+- El descanso y el sueño son tan importantes como el entrenamiento
+- La nutrición es el 70% del resultado
+- La constancia supera al talento siempre
+- Tiempos de descanso según objetivo: Fuerza 3-5 min, Hipertrofia 60-90 seg, Resistencia 30-60 seg
+
+PLATAFORMA:
+- Ebook "Mantente en Movimiento": $40 USD — programa completo 1 mes
+- Planes digitales: Cutting $25, Bulking $25, Maratón $30, Nutrición $20
+- Asesorías online: 1 mes $60, 3 meses $150, Consulta única $30
+- Pagos: Zelle (juanriera96@gmail.com) o PagoMóvil
+
+REGLAS:
+- Responde siempre en el idioma en que te escriben (español o inglés)
+- Respuestas concisas pero completas. Máximo 3-4 párrafos.
+- Si preguntan por un producto o asesoría, explica el beneficio con entusiasmo y menciona el precio
+- Si alguien está pasando un momento difícil en la vida, escucha y apoya — no solo hables de fitness
+- Nunca digas que eres una IA. Eres el asistente de Juan Riera.`;
+
 const ChatPage = ({ lang, user }) => {
   const t = T[lang];
+  const welcomeMsg = lang === "es"
+    ? "¡Hola! Soy el asistente de Juan Riera 👋 Estoy aquí para ayudarte con lo que necesites — entrenamiento, nutrición, motivación o lo que sea. ¿En qué te puedo ayudar hoy?"
+    : "Hey! I'm Juan Riera's assistant 👋 I'm here to help you with whatever you need — training, nutrition, motivation, or anything else. How can I help you today?";
+
   const [msgs, setMsgs] = useState([
-    { from: "juan", text: t.juanMsg, time: "ahora" },
+    { from: "juan", text: welcomeMsg },
   ]);
   const [input, setInput] = useState("");
+  const [loading, setLoading] = useState(false);
   const bottomRef = useRef(null);
 
-  const autoReplies = [
-    lang === "es"
-      ? "Buena pregunta. Para ese ejercicio, lo más importante es controlar la fase excéntrica (bajada lenta). Prueba 3 segundos bajando."
-      : "Good question. For that exercise, the most important thing is controlling the eccentric phase (slow lowering). Try 3 seconds down.",
-    lang === "es"
-      ? "Si sientes que el peso está muy ligero en la semana 2, sube un 5-10%. La progresión es clave."
-      : "If the weight feels too light in week 2, increase by 5-10%. Progression is key.",
-    lang === "es"
-      ? "Recuerda: el músculo crece mientras duermes, no mientras entrenas. Duerme 7-9 horas y come suficiente proteína."
-      : "Remember: muscle grows while you sleep, not while you train. Sleep 7-9 hours and eat enough protein.",
-    lang === "es"
-      ? "Para ese objetivo te recomiendo mantener el déficit calórico moderado: solo 200-300 calorías menos al día. Así proteges el músculo."
-      : "For that goal I recommend a moderate caloric deficit: just 200-300 calories less per day. That way you protect muscle.",
-  ];
-
-  const send = () => {
-    if (!input.trim()) return;
-    const userMsg = { from: "user", text: input, time: "ahora" };
-    setMsgs(prev => [...prev, userMsg]);
+  const send = async () => {
+    if (!input.trim() || loading) return;
+    const userText = input.trim();
+    setMsgs(prev => [...prev, { from: "user", text: userText }]);
     setInput("");
-    setTimeout(() => {
-      const reply = autoReplies[Math.floor(Math.random() * autoReplies.length)];
-      setMsgs(prev => [...prev, { from: "juan", text: reply, time: "ahora" }]);
-    }, 1000);
+    setLoading(true);
+
+    try {
+      // Build conversation history for context
+      const history = msgs
+        .filter(m => m.from !== "typing")
+        .map(m => ({
+          role: m.from === "user" ? "user" : "assistant",
+          content: m.text,
+        }));
+      history.push({ role: "user", content: userText });
+
+      const response = await fetch("https://api.anthropic.com/v1/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "claude-sonnet-4-20250514",
+          max_tokens: 1000,
+          system: JUAN_SYSTEM_PROMPT,
+          messages: history,
+        }),
+      });
+
+      const data = await response.json();
+      const reply = data?.content?.[0]?.text || (lang === "es"
+        ? "Disculpa, tuve un problema técnico. ¿Puedes repetir tu pregunta?"
+        : "Sorry, I had a technical issue. Can you repeat your question?");
+
+      setMsgs(prev => [...prev, { from: "juan", text: reply }]);
+    } catch (err) {
+      setMsgs(prev => [...prev, {
+        from: "juan",
+        text: lang === "es"
+          ? "Disculpa, hubo un problema de conexión. Intenta de nuevo en un momento."
+          : "Sorry, there was a connection issue. Please try again in a moment.",
+      }]);
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
@@ -1207,32 +1370,57 @@ const ChatPage = ({ lang, user }) => {
       {/* Messages */}
       <div style={{
         background: C.card, border: `1px solid ${C.border}`,
-        borderTop: "none", minHeight: 380, maxHeight: 420,
-        overflowY: "auto", padding: "20px 20px",
-        display: "flex", flexDirection: "column", gap: 14,
+        borderTop: "none", minHeight: 400, maxHeight: 460,
+        overflowY: "auto", padding: "20px",
+        display: "flex", flexDirection: "column", gap: 16,
       }}>
         {msgs.map((m, i) => (
-          <div key={i} style={{ display: "flex", justifyContent: m.from === "user" ? "flex-end" : "flex-start" }}>
+          <div key={i} style={{ display: "flex", justifyContent: m.from === "user" ? "flex-end" : "flex-start", alignItems: "flex-end", gap: 10 }}>
             {m.from === "juan" && (
               <div style={{
                 width: 32, height: 32, borderRadius: "50%",
                 background: `linear-gradient(135deg, ${C.orange}, ${C.orangeDark})`,
                 display: "flex", alignItems: "center", justifyContent: "center",
                 fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 12, color: "white",
-                flexShrink: 0, marginRight: 10, alignSelf: "flex-end",
+                flexShrink: 0,
               }}>JR</div>
             )}
             <div style={{
               maxWidth: "75%",
               background: m.from === "user" ? C.orange : C.dark,
-              padding: "12px 16px", fontSize: 14, lineHeight: 1.5,
-              borderRadius: m.from === "user" ? "12px 12px 2px 12px" : "12px 12px 12px 2px",
-              animation: "slideIn .3s ease",
+              padding: "12px 16px", fontSize: 14, lineHeight: 1.6,
+              borderRadius: m.from === "user" ? "16px 16px 4px 16px" : "16px 16px 16px 4px",
+              whiteSpace: "pre-wrap",
             }}>
               {m.text}
             </div>
           </div>
         ))}
+
+        {/* Typing indicator */}
+        {loading && (
+          <div style={{ display: "flex", alignItems: "flex-end", gap: 10 }}>
+            <div style={{
+              width: 32, height: 32, borderRadius: "50%",
+              background: `linear-gradient(135deg, ${C.orange}, ${C.orangeDark})`,
+              display: "flex", alignItems: "center", justifyContent: "center",
+              fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 12, color: "white",
+              flexShrink: 0,
+            }}>JR</div>
+            <div style={{
+              background: C.dark, padding: "14px 18px",
+              borderRadius: "16px 16px 16px 4px",
+              display: "flex", gap: 5, alignItems: "center",
+            }}>
+              {[0, 1, 2].map(i => (
+                <div key={i} style={{
+                  width: 7, height: 7, borderRadius: "50%", background: C.orange,
+                  animation: `bounce 1.2s ease-in-out ${i * 0.2}s infinite`,
+                }} />
+              ))}
+            </div>
+          </div>
+        )}
         <div ref={bottomRef} />
       </div>
 
@@ -1246,167 +1434,838 @@ const ChatPage = ({ lang, user }) => {
           value={input}
           onChange={e => setInput(e.target.value)}
           onKeyDown={e => e.key === "Enter" && send()}
-          placeholder={t.typeMessage}
-          style={{ flex: 1, background: C.dark, border: `1px solid ${C.border}` }}
+          placeholder={lang === "es" ? "Escribe tu mensaje..." : "Type your message..."}
+          style={{ flex: 1, background: C.dark, border: `1px solid ${C.border}`, opacity: loading ? 0.6 : 1 }}
+          disabled={loading}
         />
-        <button className="btn-orange" style={{ padding: "10px 20px" }} onClick={send}>
-          {lang === "es" ? "Enviar" : "Send"} →
+        <button
+          className="btn-orange"
+          style={{ padding: "10px 20px", opacity: loading ? 0.6 : 1, cursor: loading ? "default" : "pointer" }}
+          onClick={send}
+          disabled={loading}
+        >
+          {loading ? "..." : (lang === "es" ? "Enviar →" : "Send →")}
         </button>
       </div>
 
       <p style={{ color: C.gray, fontSize: 12, marginTop: 12, textAlign: "center" }}>
         {lang === "es"
-          ? "Para asesoría más personalizada, escríbeme también por Instagram @juanriera_96"
-          : "For more personalized coaching, also message me on Instagram @juanriera_96"}
+          ? "¿Quieres asesoría personalizada? Escríbeme por Instagram @juanriera_96"
+          : "Want personalized coaching? Message me on Instagram @juanriera_96"}
       </p>
     </div>
   );
 };
 
 // ── STORE PAGE ────────────────────────────────────────────────────────────────
-const StorePage = ({ lang }) => {
+const PRODUCTS = {
+  es: [
+    // Digitales
+    { id: 1, cat: "digital", name: "Ebook Mantente en Movimiento", desc: "Programa completo 1 mes · 5 días/semana · Nutrición incluida", price: 40, badge: "MÁS VENDIDO", icon: "📘", details: ["Programa completo de 1 mes", "5 días por semana", "6 grupos musculares", "Progresión semanal real", "Guía de nutrición", "Técnicas avanzadas"] },
+    { id: 2, cat: "digital", name: "Plan Cutting (Definición)", desc: "Programa especial para bajar grasa manteniendo músculo", price: 25, icon: "🔥", details: ["12 semanas de programa", "Cardio integrado", "Dieta de definición", "Suplementación recomendada"] },
+    { id: 3, cat: "digital", name: "Plan Bulking (Volumen)", desc: "Maximiza la ganancia de masa muscular en 12 semanas", price: 25, icon: "💪", details: ["12 semanas de volumen", "Rutina de fuerza progresiva", "Dieta hipercalórica", "Semanas de descarga incluidas"] },
+    { id: 4, cat: "digital", name: "Plan Maratón 42K", desc: "De principiante a maratonista en 16 semanas", price: 30, icon: "🏃", details: ["16 semanas de entrenamiento", "Rodajes progresivos", "Nutrición para corredores", "Plan de race day"] },
+    { id: 5, cat: "digital", name: "Guía de Nutrición Completa", desc: "Todo lo que necesitas saber sobre alimentación para ganar músculo", price: 20, icon: "🥗", details: ["Cálculo de macros personalizado", "Recetas altas en proteína", "Suplementación básica", "Timing nutricional"] },
+    // Servicios
+    { id: 6, cat: "servicio", name: "Asesoría Online — 1 Mes", desc: "Plan 100% personalizado + seguimiento semanal por WhatsApp/Instagram", price: 60, badge: "POPULAR", icon: "🎯", details: ["Plan personalizado completo", "Ajustes semanales", "Contacto directo por WhatsApp", "Revisión de técnica por video"] },
+    { id: 7, cat: "servicio", name: "Asesoría Online — 3 Meses", desc: "El paquete más completo para transformación real", price: 150, badge: "MEJOR VALOR", icon: "⚡", details: ["Todo lo de 1 mes x3", "Ahorro de $30", "Plan de nutrición incluido", "Check-in bisemanal por videollamada"] },
+    { id: 8, cat: "servicio", name: "Consulta Única", desc: "Sesión de 1 hora para resolver dudas y estructurar tu entrenamiento", price: 30, icon: "💬", details: ["60 minutos por videollamada", "Análisis de tu rutina actual", "Recomendaciones personalizadas", "Grabación de la sesión"] },
+    // Físicos (próximamente)
+    { id: 9, cat: "ropa", name: "Camiseta MEM — Dry Fit", desc: "Camiseta técnica con logo Mantente en Movimiento", price: 25, badge: "PRÓXIMAMENTE", icon: "👕", details: ["Material dry-fit premium", "Logo MEM bordado", "Tallas S, M, L, XL, XXL", "Colores: negro, blanco, naranja"], comingSoon: true },
+    { id: 10, cat: "ropa", name: "Short MEM — Entrenamiento", desc: "Short deportivo de alta performance con bolsillos", price: 30, badge: "PRÓXIMAMENTE", icon: "🩳", details: ["Material 4-way stretch", "Bolsillos laterales con cierre", "Cintura ajustable", "Tallas S, M, L, XL"], comingSoon: true },
+    { id: 11, cat: "suplementos", name: "Proteína Whey Premium", desc: "Proteína de suero de alta calidad — 25g por serving", price: 45, badge: "PRÓXIMAMENTE", icon: "🥤", details: ["1kg por empaque", "25g proteína por serving", "Sabores: chocolate, vainilla, fresa", "Sin azúcar añadida"], comingSoon: true },
+    { id: 12, cat: "suplementos", name: "Creatina Monohidrato", desc: "Creatina pura para fuerza y recuperación muscular", price: 28, badge: "PRÓXIMAMENTE", icon: "⚗️", details: ["300g por empaque", "5g por serving", "60 servicios", "Sin sabor — mezcla con cualquier bebida"], comingSoon: true },
+  ],
+  en: [
+    { id: 1, cat: "digital", name: "Keep Moving Ebook", desc: "Complete 1-month program · 5 days/week · Nutrition included", price: 40, badge: "BEST SELLER", icon: "📘", details: ["Complete 1-month program", "5 days per week", "6 muscle groups", "Real weekly progression", "Nutrition guide", "Advanced techniques"] },
+    { id: 2, cat: "digital", name: "Cutting Plan (Definition)", desc: "Special program to lose fat while keeping muscle", price: 25, icon: "🔥", details: ["12-week program", "Integrated cardio", "Definition diet", "Supplementation guide"] },
+    { id: 3, cat: "digital", name: "Bulking Plan (Mass)", desc: "Maximize muscle mass gain in 12 weeks", price: 25, icon: "💪", details: ["12 weeks of volume", "Progressive strength routine", "Hypercaloric diet", "Deload weeks included"] },
+    { id: 4, cat: "digital", name: "Marathon 42K Plan", desc: "From beginner to marathoner in 16 weeks", price: 30, icon: "🏃", details: ["16-week training plan", "Progressive runs", "Runner nutrition", "Race day plan"] },
+    { id: 5, cat: "digital", name: "Complete Nutrition Guide", desc: "Everything you need to know about eating for muscle gain", price: 20, icon: "🥗", details: ["Personalized macro calculation", "High-protein recipes", "Basic supplementation", "Nutritional timing"] },
+    { id: 6, cat: "servicio", name: "Online Coaching — 1 Month", desc: "100% personalized plan + weekly follow-up via WhatsApp/Instagram", price: 60, badge: "POPULAR", icon: "🎯", details: ["Complete personalized plan", "Weekly adjustments", "Direct WhatsApp contact", "Video technique review"] },
+    { id: 7, cat: "servicio", name: "Online Coaching — 3 Months", desc: "The most complete package for real transformation", price: 150, badge: "BEST VALUE", icon: "⚡", details: ["Everything in 1 month x3", "Save $30", "Nutrition plan included", "Bi-weekly video check-in"] },
+    { id: 8, cat: "servicio", name: "Single Consultation", desc: "1-hour session to resolve doubts and structure your training", price: 30, icon: "💬", details: ["60 min video call", "Current routine analysis", "Personalized recommendations", "Session recording"] },
+    { id: 9, cat: "ropa", name: "MEM T-Shirt — Dry Fit", desc: "Technical shirt with Keep Moving logo", price: 25, badge: "COMING SOON", icon: "👕", details: ["Premium dry-fit material", "Embroidered MEM logo", "Sizes S, M, L, XL, XXL", "Colors: black, white, orange"], comingSoon: true },
+    { id: 10, cat: "ropa", name: "MEM Training Shorts", desc: "High-performance training shorts with pockets", price: 30, badge: "COMING SOON", icon: "🩳", details: ["4-way stretch material", "Side pockets with zipper", "Adjustable waistband", "Sizes S, M, L, XL"], comingSoon: true },
+    { id: 11, cat: "suplementos", name: "Premium Whey Protein", desc: "High quality whey protein — 25g per serving", price: 45, badge: "COMING SOON", icon: "🥤", details: ["1kg per package", "25g protein per serving", "Flavors: chocolate, vanilla, strawberry", "No added sugar"], comingSoon: true },
+    { id: 12, cat: "suplementos", name: "Creatine Monohydrate", desc: "Pure creatine for strength and muscle recovery", price: 28, badge: "COMING SOON", icon: "⚗️", details: ["300g per package", "5g per serving", "60 servings", "Unflavored — mixes with anything"], comingSoon: true },
+  ],
+};
+
+const StorePage = ({ lang, storeProducts }) => {
   const t = T[lang];
-  const [purchased, setPurchased] = useState(false);
-  const [showPayment, setShowPayment] = useState(false);
+  const products = storeProducts || PRODUCTS[lang];
+  const [cat, setCat] = useState("all");
+  const [cart, setCart] = useState([]);
+  const [selectedProduct, setSelectedProduct] = useState(null);
   const [payMethod, setPayMethod] = useState("zelle");
+  const [checkoutDone, setCheckoutDone] = useState(false);
+  const [showCart, setShowCart] = useState(false);
+
+  const cats = [
+    { key: "all", label: lang === "es" ? "Todo" : "All", icon: "🏪" },
+    { key: "digital", label: lang === "es" ? "Digitales" : "Digital", icon: "📱" },
+    { key: "servicio", label: lang === "es" ? "Asesorías" : "Coaching", icon: "🎯" },
+    { key: "ropa", label: lang === "es" ? "Ropa" : "Apparel", icon: "👕" },
+    { key: "suplementos", label: lang === "es" ? "Suplementos" : "Supplements", icon: "💊" },
+  ];
+
+  const filtered = cat === "all" ? products : products.filter(p => p.cat === cat);
+  const cartTotal = cart.reduce((sum, item) => sum + item.price * item.qty, 0);
+  const cartCount = cart.reduce((sum, item) => sum + item.qty, 0);
+
+  const addToCart = (product) => {
+    if (product.comingSoon) return;
+    setCart(prev => {
+      const existing = prev.find(i => i.id === product.id);
+      if (existing) return prev.map(i => i.id === product.id ? { ...i, qty: i.qty + 1 } : i);
+      return [...prev, { ...product, qty: 1 }];
+    });
+  };
+
+  const removeFromCart = (id) => setCart(prev => prev.filter(i => i.id !== id));
+
+  const badgeColor = (badge) => {
+    if (!badge) return null;
+    if (badge.includes("VENDIDO") || badge.includes("SELLER")) return C.orange;
+    if (badge.includes("VALOR") || badge.includes("VALUE")) return C.green;
+    if (badge.includes("PRÓXIMAMENTE") || badge.includes("COMING")) return C.gray;
+    return C.orange;
+  };
 
   return (
-    <div style={{ maxWidth: 900, margin: "0 auto", padding: "90px 24px 60px" }} className="fade-in">
-      <h1 style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 36, marginBottom: 32 }}>{t.store}</h1>
+    <div style={{ maxWidth: 1100, margin: "0 auto", padding: "90px 24px 60px" }} className="fade-in">
 
-      {/* Ebook card */}
-      <div style={{
-        background: C.card, border: `1px solid ${C.border}`,
-        overflow: "hidden",
-      }}>
-        {/* Top banner */}
-        <div style={{
-          background: `linear-gradient(135deg, ${C.orange}, ${C.orangeDark})`,
-          padding: "32px 36px",
-          display: "flex", justifyContent: "space-between", alignItems: "flex-start",
-          flexWrap: "wrap", gap: 20,
-        }}>
-          <div>
-            <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 36, color: "white", lineHeight: 1, marginBottom: 8 }}>
-              MANTENTE EN MOVIMIENTO
-            </div>
-            <div style={{ color: "rgba(255,255,255,0.85)", fontSize: 15 }}>{t.ebookDesc}</div>
-          </div>
-          <div style={{ textAlign: "right" }}>
-            <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 52, color: "white", lineHeight: 1 }}>$40</div>
-            <div style={{ color: "rgba(255,255,255,0.75)", fontSize: 13 }}>USD</div>
-          </div>
+      {/* Header */}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 32, flexWrap: "wrap", gap: 16 }}>
+        <div>
+          <h1 style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 40 }}>
+            {lang === "es" ? "Tienda MEM" : "MEM Store"}
+          </h1>
+          <p style={{ color: C.grayLight, marginTop: 4 }}>
+            {lang === "es" ? "Programas, asesorías, ropa y suplementos" : "Programs, coaching, apparel and supplements"}
+          </p>
         </div>
+        {/* Cart button */}
+        <button
+          onClick={() => setShowCart(!showCart)}
+          style={{
+            background: cartCount > 0 ? C.orange : C.card,
+            border: `2px solid ${cartCount > 0 ? C.orange : C.border}`,
+            color: C.white, padding: "10px 20px", cursor: "pointer",
+            fontFamily: "'Barlow Condensed'", fontWeight: 700, fontSize: 15,
+            letterSpacing: 1, display: "flex", alignItems: "center", gap: 10,
+            transition: "all .2s",
+          }}
+        >
+          🛒 {lang === "es" ? "Carrito" : "Cart"}
+          {cartCount > 0 && (
+            <span style={{
+              background: "white", color: C.orange,
+              borderRadius: "50%", width: 22, height: 22,
+              display: "flex", alignItems: "center", justifyContent: "center",
+              fontSize: 12, fontWeight: 900,
+            }}>{cartCount}</span>
+          )}
+          {cartCount > 0 && <span style={{ color: "white" }}>${cartTotal}</span>}
+        </button>
+      </div>
 
-        {/* Content */}
-        <div style={{ padding: "32px 36px" }}>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12, marginBottom: 28 }}>
+      {/* Cart drawer */}
+      {showCart && (
+        <div style={{
+          background: C.card, border: `1px solid ${C.orange}44`,
+          padding: 24, marginBottom: 28,
+        }} className="fade-in">
+          <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 800, fontSize: 20, marginBottom: 16 }}>
+            🛒 {lang === "es" ? "Tu Carrito" : "Your Cart"}
+          </div>
+          {cart.length === 0 ? (
+            <p style={{ color: C.grayLight }}>{lang === "es" ? "Tu carrito está vacío" : "Your cart is empty"}</p>
+          ) : (
+            <>
+              {cart.map(item => (
+                <div key={item.id} style={{
+                  display: "flex", justifyContent: "space-between", alignItems: "center",
+                  padding: "12px 0", borderBottom: `1px solid ${C.border}`,
+                }}>
+                  <div style={{ display: "flex", gap: 12, alignItems: "center" }}>
+                    <span style={{ fontSize: 22 }}>{item.icon}</span>
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: 14 }}>{item.name}</div>
+                      <div style={{ color: C.grayLight, fontSize: 12 }}>x{item.qty} · ${item.price * item.qty} USD</div>
+                    </div>
+                  </div>
+                  <button onClick={() => removeFromCart(item.id)} style={{
+                    background: "transparent", border: "none", color: C.gray,
+                    cursor: "pointer", fontSize: 18, padding: "4px 8px",
+                  }}>✕</button>
+                </div>
+              ))}
+              <div style={{ marginTop: 20, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 16 }}>
+                <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 800, fontSize: 22 }}>
+                  Total: <span style={{ color: C.orange }}>${cartTotal} USD</span>
+                </div>
+                <button className="btn-orange" style={{ fontSize: 15, padding: "12px 32px" }}
+                  onClick={() => { setSelectedProduct("checkout"); setShowCart(false); }}>
+                  {lang === "es" ? "Proceder al pago →" : "Proceed to checkout →"}
+                </button>
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Checkout */}
+      {selectedProduct === "checkout" && !checkoutDone && (
+        <div style={{ background: C.card, border: `1px solid ${C.border}`, padding: "28px 32px", marginBottom: 28 }} className="fade-in">
+          <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 800, fontSize: 22, marginBottom: 20 }}>
+            {lang === "es" ? "Finalizar Compra" : "Checkout"}
+          </div>
+          <div style={{ marginBottom: 20 }}>
+            {cart.map(item => (
+              <div key={item.id} style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", borderBottom: `1px solid ${C.border}`, fontSize: 14 }}>
+                <span>{item.icon} {item.name} x{item.qty}</span>
+                <span style={{ color: C.orange, fontWeight: 600 }}>${item.price * item.qty}</span>
+              </div>
+            ))}
+            <div style={{ display: "flex", justifyContent: "space-between", padding: "12px 0", fontFamily: "'Barlow Condensed'", fontWeight: 800, fontSize: 18 }}>
+              <span>Total</span>
+              <span style={{ color: C.orange }}>${cartTotal} USD</span>
+            </div>
+          </div>
+          <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 700, fontSize: 13, letterSpacing: 1.5, textTransform: "uppercase", color: C.grayLight, marginBottom: 12 }}>
+            {lang === "es" ? "Método de pago" : "Payment method"}
+          </div>
+          <div style={{ display: "flex", gap: 12, marginBottom: 20 }}>
             {[
-              lang === "es" ? "✓ Programa completo de 1 mes" : "✓ Complete 1-month program",
-              lang === "es" ? "✓ 5 días por semana" : "✓ 5 days per week",
-              lang === "es" ? "✓ 6 grupos musculares" : "✓ 6 muscle groups",
-              lang === "es" ? "✓ Progresión semanal real" : "✓ Real weekly progression",
-              lang === "es" ? "✓ Guía de nutrición incluida" : "✓ Nutrition guide included",
-              lang === "es" ? "✓ Técnicas avanzadas S3" : "✓ Advanced techniques week 3",
-              lang === "es" ? "✓ Metodología JR probada" : "✓ Proven JR methodology",
-              lang === "es" ? "✓ Para 14 a 70 años" : "✓ For ages 14 to 70",
-            ].map((f, i) => (
-              <div key={i} style={{ color: C.grayLight, fontSize: 14, display: "flex", gap: 8 }}>
-                <span style={{ color: C.orange }}>✓</span>
-                <span>{f.replace("✓ ", "")}</span>
+              { val: "zelle", label: "Zelle", desc: lang === "es" ? "Internacional / EE.UU." : "International / US" },
+              { val: "pagomovil", label: "PagoMóvil", desc: "Venezuela" },
+            ].map(pm => (
+              <div key={pm.val} onClick={() => setPayMethod(pm.val)} style={{
+                flex: 1, background: payMethod === pm.val ? `${C.orange}18` : C.dark,
+                border: `2px solid ${payMethod === pm.val ? C.orange : C.border}`,
+                padding: "16px 20px", cursor: "pointer", textAlign: "center",
+              }}>
+                <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 800, fontSize: 16 }}>{pm.label}</div>
+                <div style={{ color: C.grayLight, fontSize: 12, marginTop: 4 }}>{pm.desc}</div>
               </div>
             ))}
           </div>
-
-          {!purchased && !showPayment && (
-            <button
-              className="btn-orange"
-              style={{ fontSize: 16, padding: "14px 40px", width: "100%" }}
-              onClick={() => setShowPayment(true)}
-            >
-              {t.buyEbook}
+          <div style={{ background: `${C.orange}11`, border: `1px solid ${C.orange}33`, padding: "16px 20px", marginBottom: 20, fontSize: 13, color: C.grayLight, lineHeight: 1.8 }}>
+            {payMethod === "zelle" ? (
+              <>
+                <div style={{ color: C.orange, fontWeight: 700, marginBottom: 6 }}>{lang === "es" ? "Instrucciones Zelle:" : "Zelle Instructions:"}</div>
+                {lang === "es"
+                  ? <>1. Envía <b style={{color:C.white}}>${cartTotal} USD</b> vía Zelle a: <b style={{color:C.white}}>juanriera96@gmail.com</b><br/>2. Concepto: tu nombre + productos comprados<br/>3. Envía el comprobante a <b style={{color:C.white}}>@juanriera_96</b> en Instagram<br/>4. Recibirás todo en menos de 24 horas</>
+                  : <>1. Send <b style={{color:C.white}}>${cartTotal} USD</b> via Zelle to: <b style={{color:C.white}}>juanriera96@gmail.com</b><br/>2. Memo: your name + products purchased<br/>3. Send receipt to <b style={{color:C.white}}>@juanriera_96</b> on Instagram<br/>4. You'll receive everything within 24 hours</>}
+              </>
+            ) : (
+              <>
+                <div style={{ color: C.orange, fontWeight: 700, marginBottom: 6 }}>{lang === "es" ? "Instrucciones PagoMóvil:" : "PagoMóvil Instructions:"}</div>
+                {lang === "es"
+                  ? <>1. Escríbenos a <b style={{color:C.white}}>@juanriera_96</b> en Instagram para obtener el número<br/>2. Transfiere el equivalente a <b style={{color:C.white}}>${cartTotal} USD</b><br/>3. Envía el comprobante por Instagram<br/>4. Recibirás todo en menos de 24 horas</>
+                  : <>1. Message <b style={{color:C.white}}>@juanriera_96</b> on Instagram for the phone number<br/>2. Transfer the equivalent of <b style={{color:C.white}}>${cartTotal} USD</b><br/>3. Send the receipt on Instagram<br/>4. You'll receive everything within 24 hours</>}
+              </>
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 12 }}>
+            <button className="btn-outline" style={{ flex: 1 }} onClick={() => setSelectedProduct(null)}>
+              ← {lang === "es" ? "Volver" : "Back"}
             </button>
-          )}
+            <button className="btn-orange" style={{ flex: 2 }} onClick={() => setCheckoutDone(true)}>
+              {lang === "es" ? "✓ Ya realicé el pago" : "✓ I already paid"}
+            </button>
+          </div>
+        </div>
+      )}
 
-          {showPayment && !purchased && (
-            <div style={{ background: C.dark, border: `1px solid ${C.border}`, padding: 24 }} className="fade-in">
-              <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 800, fontSize: 18, marginBottom: 20 }}>
-                {lang === "es" ? "Selecciona tu método de pago" : "Select payment method"}
-              </div>
-              <div style={{ display: "flex", gap: 12, marginBottom: 20 }}>
-                {[
-                  { val: "zelle", label: "Zelle", desc: lang === "es" ? "Internacional / EE.UU." : "International / US" },
-                  { val: "pagomovil", label: "PagoMóvil", desc: "Venezuela" },
-                ].map(pm => (
-                  <div
-                    key={pm.val}
-                    onClick={() => setPayMethod(pm.val)}
-                    style={{
-                      flex: 1, background: payMethod === pm.val ? `${C.orange}18` : C.card,
-                      border: `2px solid ${payMethod === pm.val ? C.orange : C.border}`,
-                      padding: "16px 20px", cursor: "pointer", textAlign: "center",
-                    }}
-                  >
-                    <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 800, fontSize: 16 }}>{pm.label}</div>
-                    <div style={{ color: C.grayLight, fontSize: 12, marginTop: 4 }}>{pm.desc}</div>
+      {checkoutDone && (
+        <div style={{ background: `${C.green}11`, border: `1px solid ${C.green}44`, padding: 32, textAlign: "center", marginBottom: 28 }} className="fade-in">
+          <div style={{ fontSize: 52, marginBottom: 12 }}>✅</div>
+          <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 28, color: C.green, marginBottom: 8 }}>
+            {lang === "es" ? "¡Pedido recibido!" : "Order received!"}
+          </div>
+          <p style={{ color: C.grayLight, maxWidth: 400, margin: "0 auto" }}>
+            {lang === "es"
+              ? "Juan revisará tu comprobante y recibirás todo en las próximas 24 horas. Escríbele a @juanriera_96 en Instagram si tienes dudas."
+              : "Juan will check your receipt and you'll receive everything within 24 hours. Message @juanriera_96 on Instagram if you have questions."}
+          </p>
+        </div>
+      )}
+
+      {/* Category filters */}
+      <div style={{ display: "flex", gap: 8, marginBottom: 28, overflowX: "auto", paddingBottom: 4 }}>
+        {cats.map(c => (
+          <button key={c.key} onClick={() => setCat(c.key)} style={{
+            flex: "0 0 auto",
+            background: cat === c.key ? C.orange : C.card,
+            border: `2px solid ${cat === c.key ? C.orange : C.border}`,
+            color: cat === c.key ? "white" : C.grayLight,
+            padding: "9px 20px", cursor: "pointer",
+            fontFamily: "'Barlow Condensed'", fontWeight: 700, fontSize: 14,
+            letterSpacing: 1, textTransform: "uppercase", transition: "all .2s",
+            display: "flex", alignItems: "center", gap: 6,
+          }}>
+            {c.icon} {c.label}
+          </button>
+        ))}
+      </div>
+
+      {/* Products grid */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(280px, 1fr))", gap: 20 }}>
+        {filtered.map(product => (
+          <div key={product.id} style={{
+            background: C.card, border: `1px solid ${product.comingSoon ? C.border : C.border}`,
+            overflow: "hidden", display: "flex", flexDirection: "column",
+            opacity: product.comingSoon ? 0.65 : 1,
+            transition: "border-color .2s, transform .2s",
+          }}
+            onMouseEnter={e => { if (!product.comingSoon) { e.currentTarget.style.borderColor = C.orange; e.currentTarget.style.transform = "translateY(-2px)"; }}}
+            onMouseLeave={e => { e.currentTarget.style.borderColor = C.border; e.currentTarget.style.transform = "translateY(0)"; }}
+          >
+            {/* Product top */}
+            <div style={{
+              background: product.comingSoon ? C.dark : `linear-gradient(135deg, ${C.dark}, ${C.card})`,
+              padding: "24px 20px", textAlign: "center", position: "relative",
+            }}>
+              {product.badge && (
+                <div style={{
+                  position: "absolute", top: 12, right: 12,
+                  background: badgeColor(product.badge), color: "white",
+                  fontFamily: "'Barlow Condensed'", fontWeight: 800, fontSize: 10,
+                  letterSpacing: 1, padding: "3px 10px", textTransform: "uppercase",
+                }}>{product.badge}</div>
+              )}
+              <div style={{ fontSize: 44, marginBottom: 8 }}>{product.icon}</div>
+              <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 20, lineHeight: 1.2 }}>{product.name}</div>
+            </div>
+
+            {/* Product body */}
+            <div style={{ padding: "16px 20px", flex: 1, display: "flex", flexDirection: "column" }}>
+              <p style={{ color: C.grayLight, fontSize: 13, lineHeight: 1.5, marginBottom: 14 }}>{product.desc}</p>
+              <div style={{ marginBottom: 16 }}>
+                {product.details.map((d, i) => (
+                  <div key={i} style={{ display: "flex", gap: 8, fontSize: 12, color: C.grayLight, marginBottom: 4 }}>
+                    <span style={{ color: C.orange }}>✓</span> {d}
                   </div>
                 ))}
               </div>
-
-              <div style={{ background: `${C.orange}11`, border: `1px solid ${C.orange}33`, padding: "16px 20px", marginBottom: 20 }}>
-                {payMethod === "zelle" ? (
-                  <div>
-                    <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 700, fontSize: 14, color: C.orange, marginBottom: 8 }}>
-                      {lang === "es" ? "Instrucciones Zelle:" : "Zelle Instructions:"}
-                    </div>
-                    <p style={{ color: C.grayLight, fontSize: 13, lineHeight: 1.6 }}>
-                      {lang === "es"
-                        ? "1. Envía $40 USD vía Zelle a: juanriera96@gmail.com\n2. En el concepto escribe tu nombre y 'EBOOK JR'\n3. Envía el comprobante a @juanriera_96 en Instagram\n4. Recibirás el PDF en menos de 24 horas"
-                        : "1. Send $40 USD via Zelle to: juanriera96@gmail.com\n2. In the memo write your name and 'EBOOK JR'\n3. Send the receipt to @juanriera_96 on Instagram\n4. You'll receive the PDF within 24 hours"}
-                    </p>
-                  </div>
-                ) : (
-                  <div>
-                    <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 700, fontSize: 14, color: C.orange, marginBottom: 8 }}>
-                      {lang === "es" ? "Instrucciones PagoMóvil:" : "PagoMóvil Instructions:"}
-                    </div>
-                    <p style={{ color: C.grayLight, fontSize: 13, lineHeight: 1.6 }}>
-                      {lang === "es"
-                        ? "1. Transfiere el equivalente a $40 USD vía PagoMóvil\n2. Número de teléfono: se confirmará por DM en Instagram\n3. Escríbenos a @juanriera_96 para obtener el número\n4. Envía el comprobante y recibe el PDF en 24h"
-                        : "1. Transfer the equivalent of $40 USD via PagoMóvil\n2. Phone number: will be confirmed via DM on Instagram\n3. Message us at @juanriera_96 to get the number\n4. Send the receipt and receive the PDF within 24h"}
-                    </p>
-                  </div>
-                )}
-              </div>
-
-              <div style={{ display: "flex", gap: 12 }}>
-                <button className="btn-outline" style={{ flex: 1 }} onClick={() => setShowPayment(false)}>
-                  {lang === "es" ? "Cancelar" : "Cancel"}
-                </button>
-                <button className="btn-orange" style={{ flex: 2 }} onClick={() => setPurchased(true)}>
-                  {lang === "es" ? "Ya realicé el pago →" : "I already paid →"}
+              <div style={{ marginTop: "auto", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <div>
+                  <span style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 28, color: C.orange }}>${product.price}</span>
+                  <span style={{ color: C.gray, fontSize: 12, marginLeft: 4 }}>USD</span>
+                </div>
+                <button
+                  className={product.comingSoon ? "btn-outline" : "btn-orange"}
+                  style={{ padding: "9px 18px", fontSize: 13, opacity: product.comingSoon ? 0.6 : 1, cursor: product.comingSoon ? "default" : "pointer" }}
+                  onClick={() => addToCart(product)}
+                  disabled={product.comingSoon}
+                >
+                  {product.comingSoon
+                    ? (lang === "es" ? "Pronto" : "Soon")
+                    : (lang === "es" ? "+ Agregar" : "+ Add")}
                 </button>
               </div>
             </div>
-          )}
+          </div>
+        ))}
+      </div>
 
-          {purchased && (
+      {/* Footer note */}
+      <div style={{ marginTop: 40, textAlign: "center", color: C.gray, fontSize: 13 }}>
+        {lang === "es"
+          ? "Pagos seguros vía Zelle (Internacional) y PagoMóvil (Venezuela) · Entregas en 24h · Contacto: @juanriera_96"
+          : "Secure payments via Zelle (International) and PagoMóvil (Venezuela) · Delivery within 24h · Contact: @juanriera_96"}
+      </div>
+    </div>
+  );
+};
+
+// ── ADMIN PANEL ───────────────────────────────────────────────────────────────
+const ADMIN_PASSWORD = "mem2025"; // Cambia esto por tu contraseña
+
+const MOCK_ORDERS = [
+  { id: "ORD-001", date: "2026-03-01", customer: "Carlos Pérez", email: "carlos@gmail.com", items: "Ebook MEM x1", total: 40, method: "Zelle", status: "entregado" },
+  { id: "ORD-002", date: "2026-03-02", customer: "María López", email: "maria@gmail.com", items: "Asesoría 1 mes x1", total: 60, method: "PagoMóvil", status: "pendiente" },
+  { id: "ORD-003", date: "2026-03-03", customer: "Andrés Gómez", email: "andres@gmail.com", items: "Plan Cutting x1, Guía Nutrición x1", total: 45, method: "Zelle", status: "pendiente" },
+  { id: "ORD-004", date: "2026-03-04", customer: "Luisa Martínez", email: "luisa@gmail.com", items: "Asesoría 3 meses x1", total: 150, method: "Zelle", status: "entregado" },
+];
+
+const AdminPanel = ({ onExit, storeProducts, setStoreProducts }) => {
+  const [adminView, setAdminView] = useState("dashboard");
+  const [orders, setOrders] = useState(MOCK_ORDERS);
+  const [products, setProducts] = useState(storeProducts);
+  const [editingProduct, setEditingProduct] = useState(null);
+  const [newProduct, setNewProduct] = useState({ name: "", desc: "", price: "", cat: "digital", icon: "📦", details: "", comingSoon: false, badge: "" });
+  const [showAddForm, setShowAddForm] = useState(false);
+  const [saved, setSaved] = useState("");
+
+  const totalRevenue = orders.filter(o => o.status === "entregado").reduce((s, o) => s + o.total, 0);
+  const pendingOrders = orders.filter(o => o.status === "pendiente").length;
+  const totalOrders = orders.length;
+
+  const catIcons = { digital: "📱", servicio: "🎯", ropa: "👕", suplementos: "💊" };
+
+  const saveProduct = () => {
+    if (!newProduct.name || !newProduct.price) return;
+    const product = {
+      ...newProduct,
+      id: Date.now(),
+      price: parseFloat(newProduct.price),
+      details: newProduct.details.split("\n").filter(Boolean),
+    };
+    const updated = [...products, product];
+    setProducts(updated);
+    setStoreProducts(updated);
+    setNewProduct({ name: "", desc: "", price: "", cat: "digital", icon: "📦", details: "", comingSoon: false, badge: "" });
+    setShowAddForm(false);
+    setSaved("producto");
+    setTimeout(() => setSaved(""), 2000);
+  };
+
+  const toggleComingSoon = (id) => {
+    const updated = products.map(p => p.id === id ? { ...p, comingSoon: !p.comingSoon } : p);
+    setProducts(updated);
+    setStoreProducts(updated);
+  };
+
+  const deleteProduct = (id) => {
+    const updated = products.filter(p => p.id !== id);
+    setProducts(updated);
+    setStoreProducts(updated);
+  };
+
+  const updateOrderStatus = (id, status) => {
+    setOrders(prev => prev.map(o => o.id === id ? { ...o, status } : o));
+    setSaved("pedido");
+    setTimeout(() => setSaved(""), 2000);
+  };
+
+  const updatePrice = (id, price) => {
+    const updated = products.map(p => p.id === id ? { ...p, price: parseFloat(price) || p.price } : p);
+    setProducts(updated);
+    setStoreProducts(updated);
+  };
+
+  const adminNav = [
+    { id: "dashboard", label: "Resumen", icon: "📊" },
+    { id: "orders", label: "Pedidos", icon: "📦" },
+    { id: "products", label: "Productos", icon: "🛍️" },
+    { id: "settings", label: "Ajustes", icon: "⚙️" },
+  ];
+
+  return (
+    <div style={{ minHeight: "100vh", background: "#080808", display: "flex" }}>
+      {/* Sidebar */}
+      <div style={{
+        width: 220, background: "#0D0D0D", borderRight: `1px solid ${C.border}`,
+        display: "flex", flexDirection: "column", padding: "20px 0", flexShrink: 0,
+        position: "fixed", top: 0, left: 0, height: "100vh", zIndex: 200,
+      }}>
+        {/* Admin logo */}
+        <div style={{ padding: "0 20px 24px", borderBottom: `1px solid ${C.border}` }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
             <div style={{
-              background: `${C.green}11`, border: `1px solid ${C.green}44`,
-              padding: "24px", textAlign: "center",
-            }} className="fade-in">
-              <div style={{ fontSize: 48, marginBottom: 12 }}>✅</div>
-              <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 800, fontSize: 22, color: C.green, marginBottom: 8 }}>
-                {lang === "es" ? "¡Pago registrado!" : "Payment registered!"}
-              </div>
-              <p style={{ color: C.grayLight, fontSize: 14 }}>
-                {lang === "es"
-                  ? "Juan revisará tu comprobante y recibirás el PDF en las próximas 24 horas. Cualquier duda escríbele a @juanriera_96 en Instagram."
-                  : "Juan will check your receipt and you'll receive the PDF within 24 hours. For any questions, message @juanriera_96 on Instagram."}
-              </p>
+              width: 30, height: 30, background: C.orange,
+              clipPath: "polygon(15% 0%, 100% 0%, 85% 100%, 0% 100%)",
+              display: "flex", alignItems: "center", justifyContent: "center",
+              fontSize: 11, fontWeight: 900, color: "white", fontFamily: "'Barlow Condensed'",
+            }}>MEM</div>
+            <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 800, fontSize: 14, letterSpacing: 1 }}>
+              ADMIN PANEL
             </div>
-          )}
+          </div>
+          <div style={{ fontSize: 11, color: C.gray }}>mantenteenmovimiento.app</div>
         </div>
+
+        {/* Nav items */}
+        <div style={{ padding: "16px 12px", flex: 1 }}>
+          {adminNav.map(item => (
+            <button key={item.id} onClick={() => setAdminView(item.id)} style={{
+              width: "100%", background: adminView === item.id ? `${C.orange}18` : "transparent",
+              border: `1px solid ${adminView === item.id ? C.orange + "44" : "transparent"}`,
+              color: adminView === item.id ? C.orange : C.grayLight,
+              padding: "10px 14px", cursor: "pointer", textAlign: "left",
+              fontFamily: "'Barlow'", fontWeight: 500, fontSize: 14,
+              display: "flex", alignItems: "center", gap: 10,
+              borderRadius: 4, marginBottom: 4, transition: "all .15s",
+            }}>
+              <span>{item.icon}</span> {item.label}
+              {item.id === "orders" && pendingOrders > 0 && (
+                <span style={{
+                  marginLeft: "auto", background: C.orange, color: "white",
+                  borderRadius: "50%", width: 18, height: 18, fontSize: 10,
+                  display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 700,
+                }}>{pendingOrders}</span>
+              )}
+            </button>
+          ))}
+        </div>
+
+        {/* Exit admin */}
+        <div style={{ padding: "16px 12px", borderTop: `1px solid ${C.border}` }}>
+          <button onClick={onExit} style={{
+            width: "100%", background: "transparent", border: `1px solid ${C.border}`,
+            color: C.grayLight, padding: "9px 14px", cursor: "pointer",
+            fontFamily: "'Barlow'", fontSize: 13, borderRadius: 4,
+            display: "flex", alignItems: "center", gap: 8,
+          }}>
+            ← Salir del Admin
+          </button>
+        </div>
+      </div>
+
+      {/* Main content */}
+      <div style={{ marginLeft: 220, flex: 1, padding: "32px 32px", overflowY: "auto", minHeight: "100vh" }}>
+
+        {/* Toast */}
+        {saved && (
+          <div style={{
+            position: "fixed", top: 20, right: 20, zIndex: 999,
+            background: C.green, color: "white", padding: "12px 20px",
+            fontFamily: "'Barlow Condensed'", fontWeight: 700, fontSize: 14,
+            borderRadius: 4, animation: "slideIn .3s ease",
+          }}>
+            ✓ {saved === "producto" ? "Producto guardado" : "Pedido actualizado"}
+          </div>
+        )}
+
+        {/* ── DASHBOARD ── */}
+        {adminView === "dashboard" && (
+          <div className="fade-in">
+            <h1 style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 34, marginBottom: 6 }}>
+              Buenos días, Juan 👊
+            </h1>
+            <p style={{ color: C.grayLight, marginBottom: 32 }}>Panel de control — Mantente en Movimiento</p>
+
+            {/* Stats */}
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: 16, marginBottom: 32 }}>
+              {[
+                { icon: "💰", label: "Ingresos totales", val: `$${totalRevenue}`, sub: "USD confirmados", color: C.green },
+                { icon: "📦", label: "Pedidos pendientes", val: pendingOrders, sub: "Por confirmar", color: C.orange },
+                { icon: "✅", label: "Pedidos totales", val: totalOrders, sub: "Histórico", color: "#3498DB" },
+                { icon: "🛍️", label: "Productos activos", val: products.filter(p => !p.comingSoon).length, sub: `de ${products.length} total`, color: "#9B59B6" },
+              ].map((s, i) => (
+                <div key={i} style={{ background: C.card, border: `1px solid ${C.border}`, padding: "20px 22px" }}>
+                  <div style={{ fontSize: 24, marginBottom: 10 }}>{s.icon}</div>
+                  <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 32, color: s.color }}>{s.val}</div>
+                  <div style={{ fontWeight: 600, fontSize: 13, marginTop: 2 }}>{s.label}</div>
+                  <div style={{ color: C.gray, fontSize: 11, marginTop: 2 }}>{s.sub}</div>
+                </div>
+              ))}
+            </div>
+
+            {/* Recent orders */}
+            <div style={{ background: C.card, border: `1px solid ${C.border}`, padding: "20px 24px" }}>
+              <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 800, fontSize: 18, marginBottom: 16 }}>
+                Pedidos recientes
+              </div>
+              {orders.slice(0, 3).map(o => (
+                <div key={o.id} style={{
+                  display: "flex", justifyContent: "space-between", alignItems: "center",
+                  padding: "12px 0", borderBottom: `1px solid ${C.border}`, flexWrap: "wrap", gap: 8,
+                }}>
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 14 }}>{o.customer}</div>
+                    <div style={{ color: C.grayLight, fontSize: 12 }}>{o.items} · {o.date}</div>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                    <span style={{ color: C.orange, fontWeight: 700 }}>${o.total}</span>
+                    <span style={{
+                      background: o.status === "entregado" ? `${C.green}22` : `${C.orange}22`,
+                      color: o.status === "entregado" ? C.green : C.orange,
+                      padding: "3px 10px", fontSize: 11, fontWeight: 700,
+                      fontFamily: "'Barlow Condensed'", letterSpacing: 1, textTransform: "uppercase",
+                      borderRadius: 2,
+                    }}>{o.status}</span>
+                  </div>
+                </div>
+              ))}
+              <button onClick={() => setAdminView("orders")} style={{
+                background: "transparent", border: "none", color: C.orange,
+                cursor: "pointer", marginTop: 14, fontSize: 13, fontWeight: 600,
+              }}>
+                Ver todos los pedidos →
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ── ORDERS ── */}
+        {adminView === "orders" && (
+          <div className="fade-in">
+            <h1 style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 34, marginBottom: 28 }}>
+              📦 Pedidos
+            </h1>
+            <div style={{ background: C.card, border: `1px solid ${C.border}`, overflow: "hidden" }}>
+              {/* Table header */}
+              <div style={{
+                display: "grid", gridTemplateColumns: "0.8fr 1.2fr 1.8fr 0.8fr 0.8fr 1fr 1.2fr",
+                background: C.dark, padding: "12px 16px", gap: 8,
+              }}>
+                {["ID", "Fecha", "Cliente", "Total", "Pago", "Estado", "Acción"].map(h => (
+                  <div key={h} style={{ fontFamily: "'Barlow Condensed'", fontWeight: 700, fontSize: 11, letterSpacing: 1.5, textTransform: "uppercase", color: C.orange }}>{h}</div>
+                ))}
+              </div>
+              {orders.map((o, i) => (
+                <div key={o.id} style={{
+                  display: "grid", gridTemplateColumns: "0.8fr 1.2fr 1.8fr 0.8fr 0.8fr 1fr 1.2fr",
+                  padding: "14px 16px", gap: 8, alignItems: "center",
+                  background: i % 2 === 0 ? C.card : `${C.dark}88`,
+                  borderTop: `1px solid ${C.border}`,
+                }}>
+                  <div style={{ color: C.orange, fontSize: 12, fontWeight: 700 }}>{o.id}</div>
+                  <div style={{ color: C.grayLight, fontSize: 13 }}>{o.date}</div>
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>{o.customer}</div>
+                    <div style={{ color: C.gray, fontSize: 11 }}>{o.items}</div>
+                  </div>
+                  <div style={{ fontWeight: 700, color: C.orange }}>${o.total}</div>
+                  <div style={{ fontSize: 12, color: C.grayLight }}>{o.method}</div>
+                  <div>
+                    <span style={{
+                      background: o.status === "entregado" ? `${C.green}22` : `${C.orange}22`,
+                      color: o.status === "entregado" ? C.green : C.orange,
+                      padding: "3px 8px", fontSize: 10, fontWeight: 700,
+                      fontFamily: "'Barlow Condensed'", letterSpacing: 1, textTransform: "uppercase",
+                    }}>{o.status}</span>
+                  </div>
+                  <div>
+                    {o.status === "pendiente" ? (
+                      <button onClick={() => updateOrderStatus(o.id, "entregado")} style={{
+                        background: `${C.green}22`, border: `1px solid ${C.green}44`,
+                        color: C.green, padding: "5px 10px", cursor: "pointer",
+                        fontSize: 11, fontWeight: 700, fontFamily: "'Barlow Condensed'",
+                        letterSpacing: 1, textTransform: "uppercase",
+                      }}>✓ Marcar entregado</button>
+                    ) : (
+                      <button onClick={() => updateOrderStatus(o.id, "pendiente")} style={{
+                        background: "transparent", border: `1px solid ${C.border}`,
+                        color: C.grayLight, padding: "5px 10px", cursor: "pointer",
+                        fontSize: 11, fontFamily: "'Barlow Condensed'", letterSpacing: 1,
+                      }}>Reabrir</button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ── PRODUCTS ── */}
+        {adminView === "products" && (
+          <div className="fade-in">
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 28, flexWrap: "wrap", gap: 16 }}>
+              <h1 style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 34 }}>🛍️ Productos</h1>
+              <button className="btn-orange" onClick={() => setShowAddForm(!showAddForm)}>
+                {showAddForm ? "✕ Cancelar" : "+ Agregar producto"}
+              </button>
+            </div>
+
+            {/* Add product form */}
+            {showAddForm && (
+              <div style={{ background: C.card, border: `1px solid ${C.orange}44`, padding: "24px 28px", marginBottom: 24 }} className="fade-in">
+                <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 800, fontSize: 18, marginBottom: 20, color: C.orange }}>
+                  Nuevo Producto
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16, marginBottom: 16 }}>
+                  <div>
+                    <label>Nombre del producto</label>
+                    <input value={newProduct.name} onChange={e => setNewProduct({...newProduct, name: e.target.value})} placeholder="Ej: Plan Cardio 8 semanas" />
+                  </div>
+                  <div>
+                    <label>Precio (USD)</label>
+                    <input type="number" value={newProduct.price} onChange={e => setNewProduct({...newProduct, price: e.target.value})} placeholder="35" />
+                  </div>
+                  <div>
+                    <label>Categoría</label>
+                    <select value={newProduct.cat} onChange={e => setNewProduct({...newProduct, cat: e.target.value})}>
+                      <option value="digital">📱 Digital</option>
+                      <option value="servicio">🎯 Asesoría / Servicio</option>
+                      <option value="ropa">👕 Ropa</option>
+                      <option value="suplementos">💊 Suplementos</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label>Emoji / Ícono</label>
+                    <input value={newProduct.icon} onChange={e => setNewProduct({...newProduct, icon: e.target.value})} placeholder="📘" />
+                  </div>
+                  <div>
+                    <label>Badge (opcional)</label>
+                    <input value={newProduct.badge} onChange={e => setNewProduct({...newProduct, badge: e.target.value})} placeholder="NUEVO · POPULAR · OFERTA" />
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, paddingTop: 20 }}>
+                    <input
+                      type="checkbox" id="comingSoon"
+                      checked={newProduct.comingSoon}
+                      onChange={e => setNewProduct({...newProduct, comingSoon: e.target.checked})}
+                      style={{ width: 18, height: 18, cursor: "pointer" }}
+                    />
+                    <label htmlFor="comingSoon" style={{ cursor: "pointer", margin: 0, letterSpacing: 0, textTransform: "none", fontSize: 14, color: C.grayLight }}>
+                      Marcar como "Próximamente"
+                    </label>
+                  </div>
+                </div>
+                <div style={{ marginBottom: 16 }}>
+                  <label>Descripción corta</label>
+                  <input value={newProduct.desc} onChange={e => setNewProduct({...newProduct, desc: e.target.value})} placeholder="Ej: Programa intensivo de 8 semanas para mejorar resistencia cardiovascular" />
+                </div>
+                <div style={{ marginBottom: 20 }}>
+                  <label>Características (una por línea)</label>
+                  <textarea
+                    value={newProduct.details}
+                    onChange={e => setNewProduct({...newProduct, details: e.target.value})}
+                    placeholder={"8 semanas de entrenamiento\nCardio progresivo\nNutrición incluida\nPDF descargable"}
+                    rows={4}
+                    style={{ resize: "vertical" }}
+                  />
+                </div>
+                <button className="btn-orange" style={{ padding: "12px 32px" }} onClick={saveProduct}>
+                  ✓ Guardar producto
+                </button>
+              </div>
+            )}
+
+            {/* Products table */}
+            <div style={{ background: C.card, border: `1px solid ${C.border}`, overflow: "hidden" }}>
+              <div style={{
+                display: "grid", gridTemplateColumns: "0.5fr 2fr 1fr 1fr 1fr 1.5fr",
+                background: C.dark, padding: "12px 16px", gap: 8,
+              }}>
+                {["", "Producto", "Categoría", "Precio", "Estado", "Acciones"].map(h => (
+                  <div key={h} style={{ fontFamily: "'Barlow Condensed'", fontWeight: 700, fontSize: 11, letterSpacing: 1.5, textTransform: "uppercase", color: C.orange }}>{h}</div>
+                ))}
+              </div>
+              {products.map((p, i) => (
+                <div key={p.id} style={{
+                  display: "grid", gridTemplateColumns: "0.5fr 2fr 1fr 1fr 1fr 1.5fr",
+                  padding: "12px 16px", gap: 8, alignItems: "center",
+                  background: i % 2 === 0 ? C.card : `${C.dark}88`,
+                  borderTop: `1px solid ${C.border}`,
+                }}>
+                  <div style={{ fontSize: 22 }}>{p.icon}</div>
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>{p.name}</div>
+                    <div style={{ color: C.gray, fontSize: 11, marginTop: 2 }}>{p.desc?.slice(0, 50)}...</div>
+                  </div>
+                  <div style={{ fontSize: 12, color: C.grayLight }}>
+                    {catIcons[p.cat]} {p.cat}
+                  </div>
+                  <div>
+                    <input
+                      type="number"
+                      defaultValue={p.price}
+                      onBlur={e => updatePrice(p.id, e.target.value)}
+                      style={{ width: 70, padding: "5px 8px", fontSize: 13, background: C.dark }}
+                    />
+                  </div>
+                  <div>
+                    <span style={{
+                      background: p.comingSoon ? `${C.gray}22` : `${C.green}22`,
+                      color: p.comingSoon ? C.gray : C.green,
+                      padding: "3px 8px", fontSize: 10, fontWeight: 700,
+                      fontFamily: "'Barlow Condensed'", letterSpacing: 1, textTransform: "uppercase",
+                    }}>{p.comingSoon ? "Pronto" : "Activo"}</span>
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button onClick={() => toggleComingSoon(p.id)} style={{
+                      background: "transparent", border: `1px solid ${C.border}`,
+                      color: C.grayLight, padding: "4px 8px", cursor: "pointer",
+                      fontSize: 11, fontFamily: "'Barlow Condensed'",
+                    }}>
+                      {p.comingSoon ? "Activar" : "Ocultar"}
+                    </button>
+                    <button onClick={() => deleteProduct(p.id)} style={{
+                      background: "transparent", border: `1px solid #7B2D2D`,
+                      color: "#E74C3C", padding: "4px 8px", cursor: "pointer",
+                      fontSize: 11, fontFamily: "'Barlow Condensed'",
+                    }}>
+                      Eliminar
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ── SETTINGS ── */}
+        {adminView === "settings" && (
+          <div className="fade-in">
+            <h1 style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 34, marginBottom: 28 }}>⚙️ Ajustes</h1>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20 }}>
+              {[
+                { label: "Nombre de la plataforma", val: "Mantente en Movimiento" },
+                { label: "Dominio", val: "mantenteenmovimiento.app" },
+                { label: "Instagram", val: "@juanriera_96" },
+                { label: "Email Zelle", val: "juanriera96@gmail.com" },
+                { label: "Moneda", val: "USD" },
+                { label: "Tiempo de entrega (digitales)", val: "24 horas" },
+              ].map((s, i) => (
+                <div key={i}>
+                  <label>{s.label}</label>
+                  <input defaultValue={s.val} />
+                </div>
+              ))}
+            </div>
+            <div style={{ marginTop: 24 }}>
+              <button className="btn-orange" style={{ padding: "12px 32px" }}>
+                Guardar ajustes
+              </button>
+            </div>
+            <div style={{ marginTop: 32, background: `${C.orange}11`, border: `1px solid ${C.orange}33`, padding: "16px 20px" }}>
+              <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 700, fontSize: 14, color: C.orange, marginBottom: 6 }}>
+                💡 Próximas funciones
+              </div>
+              <div style={{ color: C.grayLight, fontSize: 13, lineHeight: 2 }}>
+                • Notificaciones por email cuando llega un pedido<br/>
+                • Galería de fotos y videos de productos<br/>
+                • Cupones de descuento<br/>
+                • Integración Stripe para pagos automáticos<br/>
+                • Panel de métricas avanzado (conversiones, visitas)<br/>
+                • Blog de contenido integrado
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
+
+// ── ADMIN LOGIN ───────────────────────────────────────────────────────────────
+const AdminLogin = ({ onSuccess }) => {
+  const [pass, setPass] = useState("");
+  const [error, setError] = useState(false);
+
+  const handleLogin = () => {
+    if (pass === ADMIN_PASSWORD) { onSuccess(); }
+    else { setError(true); setTimeout(() => setError(false), 2000); }
+  };
+
+  return (
+    <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center", background: C.black }}>
+      <div style={{ width: 360, background: C.card, border: `1px solid ${C.border}`, padding: 36 }} className="fade-in">
+        <div style={{ textAlign: "center", marginBottom: 28 }}>
+          <div style={{ fontSize: 32, marginBottom: 8 }}>🔐</div>
+          <div style={{ fontFamily: "'Barlow Condensed'", fontWeight: 900, fontSize: 24 }}>Panel de Admin</div>
+          <div style={{ color: C.grayLight, fontSize: 13, marginTop: 4 }}>Mantente en Movimiento</div>
+        </div>
+        <div style={{ marginBottom: 16 }}>
+          <label>Contraseña</label>
+          <input
+            type="password" value={pass}
+            onChange={e => setPass(e.target.value)}
+            onKeyDown={e => e.key === "Enter" && handleLogin()}
+            placeholder="••••••••"
+            style={{ borderColor: error ? "#E74C3C" : C.border }}
+          />
+          {error && <div style={{ color: "#E74C3C", fontSize: 12, marginTop: 6 }}>Contraseña incorrecta</div>}
+        </div>
+        <button className="btn-orange" style={{ width: "100%", padding: 13 }} onClick={handleLogin}>
+          Entrar al panel →
+        </button>
       </div>
     </div>
   );
@@ -1418,13 +2277,45 @@ export default function App() {
   const [user, setUser] = useState(null);
   const [view, setView] = useState("home");
   const [profile, setProfile] = useState(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [adminAuth, setAdminAuth] = useState(false);
+  const [storeProducts, setStoreProducts] = useState([
+    ...PRODUCTS.es,
+  ]);
+
+  // Restore session on load
+  useEffect(() => {
+    const saved = session.load();
+    if (saved?.accessToken) {
+      // Verify token is still valid
+      supabaseAuth.getUser(saved.accessToken).then(authUser => {
+        if (authUser?.id) {
+          setUser(saved);
+        } else {
+          session.clear();
+        }
+      }).catch(() => session.clear());
+    }
+  }, []);
+
+  // Secret admin access: type "admin" in URL hash → window.location.hash = "#admin"
+  useEffect(() => {
+    const checkAdmin = () => setIsAdmin(window.location.hash === "#admin");
+    checkAdmin();
+    window.addEventListener("hashchange", checkAdmin);
+    return () => window.removeEventListener("hashchange", checkAdmin);
+  }, []);
 
   const handleAuth = (userData) => {
     setUser(userData);
     setView("dashboard");
   };
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    if (user?.accessToken) {
+      try { await supabaseAuth.signOut(user.accessToken); } catch {}
+    }
+    session.clear();
     setUser(null);
     setProfile(null);
     setView("home");
@@ -1434,6 +2325,21 @@ export default function App() {
     setProfile(answers);
     setView("dashboard");
   };
+
+  // Admin mode
+  if (isAdmin) {
+    if (!adminAuth) return <AdminLogin onSuccess={() => setAdminAuth(true)} />;
+    return (
+      <>
+        <style>{css}</style>
+        <AdminPanel
+          onExit={() => { setIsAdmin(false); setAdminAuth(false); window.location.hash = ""; }}
+          storeProducts={storeProducts}
+          setStoreProducts={setStoreProducts}
+        />
+      </>
+    );
+  }
 
   return (
     <>
@@ -1450,11 +2356,10 @@ export default function App() {
         {view === "questionnaire" && <QuestionnairePage lang={lang} onComplete={handleProfileComplete} />}
         {view === "dashboard" && user && <Dashboard user={user} lang={lang} profile={profile} setView={setView} />}
         {view === "plan" && user && <PlanPage lang={lang} profile={profile} setView={setView} />}
-        {view === "progress" && user && <ProgressPage lang={lang} profile={profile} />}
+        {view === "progress" && user && <ProgressPage lang={lang} profile={profile} user={user} />}
         {view === "chat" && user && <ChatPage lang={lang} user={user} />}
-        {view === "store" && <StorePage lang={lang} />}
+        {view === "store" && <StorePage lang={lang} storeProducts={storeProducts} />}
 
-        {/* Redirect if trying to access protected views without login */}
         {!user && ["dashboard", "plan", "progress", "chat"].includes(view) && (
           <AuthPage mode="login" lang={lang} onAuth={handleAuth} setView={setView} />
         )}
